@@ -17,6 +17,26 @@ myst:
 
 ## Unreleased
 
+- {{ Fix }} The Windows `python` CLI now handles paths across multiple drive
+  letters by mounting referenced drives at distinct virtual roots such as `/c`
+  and `/d`.
+
+- {{ Fix }} Fixed a segfault error in the garbage collector due to stack
+  switching. The garbage collector would walk `tstate.current_frame` to find
+  objects it could mark as definitely alive. However, `tstate.current_frame`
+  includes some stack memory which can be evicted when the task is suspended. To
+  fix, we null out `tstate.current_frame` while the task is suspended and
+  restore it when we resume.
+  {pr}`6466`
+
+- {{ Breaking }} Removed support for JSPI with Node 20. This support used an
+  early version of the JSPI proposal. Node 20 is end of life since March 2026.
+  {pr}`6465`
+
+## Version 314.0.7
+
+_September 14, 2026_
+
 - {{ Feature }} Added a `dedent` option to {js:func}`pyodide.runPython` and
   {js:func}`pyodide.runPythonAsync` (and to the underlying
   {py:func}`pyodide.code.eval_code`, {py:func}`pyodide.code.eval_code_async`
@@ -244,6 +264,11 @@ _June 09, 2026_
   are passed to Python.
   {pr}`6245`
 
+## Version 0.29.5
+
+_September 15, 2026_
+
+{{Fix}} Fix compatibility of python cli with Node 26.
 
 ## Version 0.29.4
 
@@ -532,6 +557,12 @@ _July 4, 2025_
   - pygame-ce
   - pyproj
   - zarr
+
+## Version 0.27.8
+
+_September 15, 2026_
+
+{{Fix}} Fix compatibility of python cli with Node 26.
 
 ## Version 0.27.7
 
