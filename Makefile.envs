@@ -3,6 +3,8 @@ export PYODIDE_EMSCRIPTEN_VERSION ?= 5.0.3
 export PYODIDE_EMSDK_DIR=$(PYODIDE_ROOT)/emsdk/emsdk-$(PYODIDE_EMSCRIPTEN_VERSION)
 export PYODIDE_VERSION ?= 314.1.0.dev0
 export PYODIDE_ABI_VERSION ?= 2026_0
+# Initial size of the WebAssembly heap in bytes, also used by the JS runtime
+export INITIAL_MEMORY ?= 31457280
 
 export PYTHON_ARCHIVE_SHA256=c609e078adab90e2c6bacb6afafacd5eaf60cd94cf670f1e159565725fcd448d
 
@@ -170,13 +172,15 @@ export MAIN_MODULE_LDFLAGS_COMMON= $(LDFLAGS_BASE) \
 	-s USE_ZLIB \
 	-s USE_BZIP2 \
 	-s FORCE_FILESYSTEM=1 \
-	-s INITIAL_MEMORY=31457280 \
+	-s INITIAL_MEMORY=$(INITIAL_MEMORY) \
 	-s ALLOW_MEMORY_GROWTH=1 \
 	-s MAXIMUM_MEMORY=4GB \
+	-s IMPORTED_MEMORY \
 	-s FS_DEBUG=1 \
 	-s STACK_SIZE=10MB \
 	-s EXPORTED_FUNCTIONS='$(EXPORTS)' \
 	-sEXPORTED_RUNTIME_METHODS='$(EXPORTED_RUNTIME_METHODS)' \
+	--js-library=src/core/libjsverror.js \
 	\
 	-lpython$(PYMAJOR).$(PYMINOR)$(CPYTHON_ABI_FLAGS) \
 	-lffi \
@@ -212,7 +216,6 @@ export MAIN_MODULE_LDFLAGS= $(MAIN_MODULE_LDFLAGS_COMMON) \
 	-lhtml5.js \
 	-lhtml5_webgl.js \
 	-lsdl.js \
-	--js-library=src/core/libjsverror.js \
 	-sMAX_WEBGL_VERSION=2  \
 	-sGL_WORKAROUND_SAFARI_GETCONTEXT_BUG=0 \
 	-Wl,--wrap=__syscall_connect \
@@ -243,12 +246,15 @@ EXPORTS=_main \
    ,_print_stderr \
    \
    ,_PyBuffer_Release \
+   ,__Py_emscripten_signal_clock \
+   ,__Py_emscripten_signal_in_memory \
    ,_Py_DecRef \
    ,_PyDict_New \
    ,_PyDict_SetItem \
    ,__PyErr_CheckSignals \
    ,_PyErr_CheckSignals \
    ,_PyErr_Clear \
+   ,_PyErr_GetRaisedException \
    ,_PyErr_Occurred \
    ,_PyErr_Print \
    ,_PyErr_SetRaisedException \
@@ -303,9 +309,14 @@ ifeq ($(DISABLE_DYLINK), 1)
 		,HEAPU64 \
 		,HEAPF32 \
 		,HEAPF64
+	# We need to prevent falling back to the JS call trampoline because
+	# it would break stack switching. So we force the linker to keep
+	# getWasmTrampolineModule though it is only called from JS.
+	# Remove with Python 3.16
 	export MAIN_MODULE_LDFLAGS= $(MAIN_MODULE_LDFLAGS_COMMON) \
 		-s ALLOW_TABLE_GROWTH \
-		-sERROR_ON_UNDEFINED_SYMBOLS=0
+		-sERROR_ON_UNDEFINED_SYMBOLS=0 \
+		-Wl,-u,__em_js__getWasmTrampolineModule
 
 endif
 

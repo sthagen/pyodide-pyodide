@@ -11,6 +11,7 @@ import {
 } from "./compat";
 
 import { createSettings } from "./emscripten-settings";
+import { createLimitedMemory } from "./memory-limit";
 import { version as version_ } from "./version";
 
 import type { PyodideAPI } from "./api.js";
@@ -205,6 +206,13 @@ export interface PyodideConfig {
   toJsLiteralMap?: boolean;
 
   /**
+   * The maximum size, in bytes, that the WebAssembly heap may grow to.
+   * Allocations beyond it fail with a :py:exc:`MemoryError`. It defaults to
+   * 4 GiB, which is also the most memory a 32-bit address can reach.
+   */
+  maxMemoryBytes?: number;
+
+  /**
    * Determine the value of ``sys.executable``.
    * @ignore
    */
@@ -272,7 +280,11 @@ async function initializeConfiguration(
 
   if (!options.lockFileContents) {
     const lockFileURL = options.lockFileURL ?? indexURL + "pyodide-lock.json";
-    options.lockFileContents = loadLockFile(lockFileURL);
+    const lockFile = loadLockFile(lockFileURL);
+    // Prevent an unhandled rejection (which ends Node) if loading fails before
+    // it is awaited; the failure reaches loadPyodide through packageIndexReady.
+    lockFile.catch(() => {});
+    options.lockFileContents = lockFile;
     // packageBaseUrl isn't present, try using base location of lockFileUrl. If
     // lockFileURL is relative, use location as the base URL.
     options.packageBaseUrl ??= calculateInstallBaseUrl(lockFileURL);
@@ -359,7 +371,6 @@ async function prepareSnapshot(
     ? (snp as Uint8Array)
     : new Uint8Array(snp);
   emscriptenSettings.noInitialRun = true;
-  // @ts-ignore
   emscriptenSettings.INITIAL_MEMORY = snapshot.length;
 
   return snapshot;
@@ -372,7 +383,11 @@ async function instantiatePyodideModule(
   createPyodideModule: CreatePyodideModuleFn,
   emscriptenSettings: EmscriptenSettings,
 ): Promise<PyodideModule> {
-  const module = await createPyodideModule(emscriptenSettings);
+  // instantiateWasmFailed only ever rejects.
+  const module = (await Promise.race([
+    createPyodideModule(emscriptenSettings),
+    emscriptenSettings.instantiateWasmFailed,
+  ])) as PyodideModule;
 
   // Handle early exit
   if (emscriptenSettings.exitCode !== undefined) {
@@ -488,6 +503,12 @@ export async function loadPyodide(
 
   // Stage 4: Prepare snapshot
   const snapshot = await prepareSnapshot(config, emscriptenSettings);
+  if (config.maxMemoryBytes !== undefined) {
+    emscriptenSettings.wasmMemory = createLimitedMemory(
+      emscriptenSettings.INITIAL_MEMORY,
+      config.maxMemoryBytes,
+    );
+  }
 
   // Stage 5: Create and initialize the Emscripten module
   const pyodideModule = await instantiatePyodideModule(

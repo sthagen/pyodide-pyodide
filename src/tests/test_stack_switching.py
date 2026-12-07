@@ -27,7 +27,7 @@ def assert_no_stack_leak(request):
     if selenium is None:
         yield
         return
-    if selenium.browser in ("firefox", "safari"):
+    if selenium.browser == "safari":
         yield
         return
     before = selenium.run_js(STACK_CHECK_JS)
@@ -39,7 +39,6 @@ def assert_no_stack_leak(request):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_syncify_awaitable_types_accept(selenium):
     from asyncio import create_task, gather, sleep
@@ -63,7 +62,6 @@ def test_syncify_awaitable_types_accept(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_syncify_awaitable_type_errors(selenium):
     import pytest
@@ -93,9 +91,13 @@ def test_syncify_not_supported(selenium_standalone_noload):
     selenium = selenium_standalone_noload
     selenium.run_js(
         """
-        // Ensure that it's not supported by deleting WebAssembly.Suspender
-        delete WebAssembly.Suspender;
-        delete WebAssembly.Suspending;
+        // Ensure that it's not supported by deleting WebAssembly.Suspender.
+        // Do it from a page script: Firefox runs WebDriver scripts in a
+        // sandbox with its own copy of the JS builtins.
+        const script = document.createElement("script");
+        script.textContent =
+          "delete WebAssembly.Suspender; delete WebAssembly.Suspending;";
+        document.head.appendChild(script);
         let pyodide = await loadPyodide({});
         await assertThrowsAsync(
           async () => await pyodide._api.pyodide_code.eval_code.callPromising("1+1"),
@@ -115,7 +117,6 @@ def test_syncify_not_supported(selenium_standalone_noload):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_syncify1(selenium):
     from pyodide.code import run_js
@@ -133,7 +134,6 @@ def test_syncify1(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide(packages=["pytest"])
 def test_syncify2(selenium):
     import importlib.metadata
@@ -152,7 +152,6 @@ def test_syncify2(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide(packages=["pytest"])
 def test_syncify_error(selenium):
     import pytest
@@ -173,7 +172,6 @@ def test_syncify_error(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_syncify_null(selenium):
     from pyodide.code import run_js
@@ -191,8 +189,18 @@ def test_syncify_null(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
-def test_syncify_no_suspender(selenium):
+@pytest.mark.parametrize("debug", [False, True])
+def test_syncify_no_suspender(selenium, debug):
+    # In debug mode, destroying the temporary proxy used to call repr() while
+    # the RuntimeError was set, which lost it and raised a SystemError instead.
+    orig = selenium.run_js(f"return pyodide.setDebug({str(debug).lower()});")
+    try:
+        _check_syncify_no_suspender(selenium)
+    finally:
+        selenium.run_js(f"pyodide.setDebug({str(orig).lower()});")
+
+
+def _check_syncify_no_suspender(selenium):
     selenium.run_js(
         """
         await pyodide.loadPackage("pytest");
@@ -248,9 +256,58 @@ def test_syncify_getset(selenium):
 
 @requires_jspi
 @pytest.mark.requires_dynamic_linking
-@pytest.mark.skip(reason="Will fix in a followup")
 @run_in_pyodide
-def test_syncify_ctypes(selenium):
+def test_syncify_ctypes_closure(selenium):
+    from ctypes import (
+        POINTER,
+        PYFUNCTYPE,
+        Structure,
+        byref,
+        c_char_p,
+        c_int,
+        py_object,
+        pythonapi,
+    )
+
+    from pyodide.code import run_js
+    from pyodide.ffi import run_sync
+
+    test = run_js(
+        """
+        (async function test() {
+            await sleep(1000);
+            return 7;
+        })
+        """
+    )
+
+    PyCFunction = PYFUNCTYPE(py_object, py_object, py_object)
+
+    class PyMethodDef(Structure):
+        _fields_ = [
+            ("ml_name", c_char_p),
+            ("ml_meth", PyCFunction),
+            ("ml_flags", c_int),
+            ("ml_doc", c_char_p),
+        ]
+
+    @PyCFunction
+    def wrapper(self, arg):
+        return run_sync(test())
+
+    METH_O = 0x0008
+    method_def = PyMethodDef(b"wrapper", wrapper, METH_O, None)
+    pythonapi.PyCFunction_NewEx.argtypes = [POINTER(PyMethodDef), py_object, py_object]
+    pythonapi.PyCFunction_NewEx.restype = py_object
+    func = pythonapi.PyCFunction_NewEx(byref(method_def), None, None)
+    assert func(None) == 7
+
+
+@requires_jspi
+@pytest.mark.requires_dynamic_linking
+@pytest.mark.skip(reason="ffi_call() in libffi does not work with JSPI yet")
+@run_in_pyodide
+def test_syncify_ctypes_call(selenium):
     from pyodide.code import run_js
     from pyodide.ffi import run_sync
 
@@ -320,21 +377,49 @@ def test_cpp_exceptions_and_syncify(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_two_way_transfer(selenium):
     res = selenium.run_js(
         """
+        const waiting = {};
+        let onWait;
+        function wait(n) {
+            return new Promise((resolve) => {
+                waiting[n] = resolve;
+                onWait?.();
+            });
+        }
+        async function untilWaiting(n) {
+            while (!waiting[n]) {
+                await new Promise((resolve) => (onWait = resolve));
+            }
+        }
+
         pyodide.runPython(`
             from pyodide.ffi import run_sync
             l = []
-            def f(n, t):
-                from js import sleep
-                for i in range(5):
-                    run_sync(sleep(t))
+            def f(n, wait):
+                for i in range(3):
+                    run_sync(wait(n))
                     l.append([n, i])
         `);
-        f = pyodide.globals.get("f");
-        await Promise.all([f.callPromising("a", 15), f.callPromising("b", 21)])
+        const f = pyodide.globals.get("f");
+        const done = Promise.all([
+            f.callPromising("a", wait),
+            f.callPromising("b", wait),
+        ]);
+        const remaining = { a: 3, b: 3 };
+        for (const n of ["a", "b", "a", "a", "b", "b"]) {
+            await untilWaiting(n);
+            const resolve = waiting[n];
+            delete waiting[n];
+            resolve();
+            remaining[n]--;
+            if (remaining[n] > 0) {
+                // Wait until it ran up to the next run_sync()
+                await untilWaiting(n);
+            }
+        }
+        await done;
         f.destroy();
         const l = pyodide.globals.get("l");
         const res = l.toJs();
@@ -346,18 +431,13 @@ def test_two_way_transfer(selenium):
         ["a", 0],
         ["b", 0],
         ["a", 1],
-        ["b", 1],
         ["a", 2],
-        ["a", 3],
+        ["b", 1],
         ["b", 2],
-        ["a", 4],
-        ["b", 3],
-        ["b", 4],
     ]
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_sync_async_mix(selenium):
     res = selenium.run_js(
         """
@@ -404,7 +484,6 @@ def test_sync_async_mix(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_nested_syncify(selenium):
     res = selenium.run_js(
         """
@@ -465,7 +544,6 @@ def test_nested_syncify(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 async def test_promise_methods(selenium):
     from asyncio import sleep
@@ -500,7 +578,6 @@ async def test_promise_methods(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_throw_from_switcher(selenium):
     """
     This used to fail because because a()'s error status got stolen by b(). This
@@ -548,7 +625,6 @@ def test_throw_from_switcher(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_switch_from_except_block(selenium):
     """Test for issue #4566"""
     result = selenium.run_js(
@@ -636,8 +712,7 @@ def test(n):
 """
 
 
-@pytest.mark.xfail_browsers(firefox="requires jspi", safari="requires jspi")
-@pytest.mark.requires_dynamic_linking
+@pytest.mark.xfail_browsers(safari="requires jspi")
 @pytest.mark.parametrize(
     "script", [LEAK_SCRIPT1, LEAK_SCRIPT2, LEAK_SCRIPT3, LEAK_SCRIPT4]
 )
@@ -672,7 +747,6 @@ def test_memory_leak(selenium, script):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_run_until_complete(selenium):
     from asyncio import create_task, gather, get_event_loop, sleep
@@ -699,7 +773,6 @@ def test_run_until_complete(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_can_run_sync(selenium):
     results = selenium.run_js(
         """
@@ -770,7 +843,6 @@ def test_can_run_sync(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_async_promising_sync_error(selenium):
     import pytest
 
@@ -797,7 +869,6 @@ def test_async_promising_sync_error(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_async_promising_async_error(selenium):
     import pytest
 
@@ -825,7 +896,6 @@ def test_async_promising_async_error(selenium):
 
 @pytest.mark.skip_refcount_check
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_return_promising_no_crash(selenium):
     """This used to fatally fail.
 
@@ -835,7 +905,7 @@ def test_return_promising_no_crash(selenium):
     """
     selenium.run_js(
         """
-        globalThis.f = function f() {
+        self.f = function f() {
             return task.callPromising();
         };
         pyodide.runPython(`
@@ -889,7 +959,6 @@ SUSPEND_ON_PROMISE_SETUP = """
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_ambient_context_survives_switch(selenium):
     """The context of the event loop turn must not be carried off by a task.
 
@@ -933,7 +1002,6 @@ def test_contextvars_ambient_context_survives_switch(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_survive_interleaved_switches(selenium):
     """Stack switches are not properly nested.
 
@@ -975,7 +1043,6 @@ def test_contextvars_survive_interleaved_switches(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_task_writes_are_isolated(selenium):
     """A task inherits a *copy* of its caller's context, like asyncio.Task does.
 
@@ -1024,7 +1091,6 @@ def test_contextvars_task_writes_are_isolated(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_released_after_task(selenium):
     """A recycled thread state must not pin the context it used to hold."""
     alive = selenium.run_js(
@@ -1069,7 +1135,6 @@ def test_contextvars_released_after_task(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 async def test_contextvars_concurrent_tasks(selenium):
     """Concurrent coroutines that syncify in the middle must not see each other's
@@ -1102,7 +1167,6 @@ async def test_contextvars_concurrent_tasks(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @run_in_pyodide
 def test_asyncio_running_loop_in_task(selenium):
     """The running event loop lives on the thread state, so a task with a thread
@@ -1126,7 +1190,6 @@ def test_asyncio_running_loop_in_task(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_task_does_not_invent_a_running_loop(selenium):
     """A task inherits the loop that is really running, not get_event_loop().
 
@@ -1183,7 +1246,6 @@ def test_task_does_not_invent_a_running_loop(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_three_interleaved_tasks(selenium):
     """Three tasks, each suspending twice, resumed in an order unrelated to the
     order they suspended in.
@@ -1269,7 +1331,6 @@ def test_contextvars_three_interleaved_tasks(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_contextvars_task_spawned_from_running_task(selenium):
     """Two parent tasks that each re-enter Python from JS while running.
 
@@ -1404,7 +1465,6 @@ def test_contextvars_task_spawned_from_running_task(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_threading_local_shared_with_tasks(selenium):
     """threading.local() is shared with calls that stack switch.
 
@@ -1460,7 +1520,6 @@ def test_threading_local_shared_with_tasks(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_task_inherits_asyncgen_hooks(selenium):
     """sys.set_asyncgen_hooks() applies inside promising tasks.
 
@@ -1518,7 +1577,6 @@ def test_task_inherits_asyncgen_hooks(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 @pytest.mark.parametrize("hook", ["trace", "profile"])
 def test_task_inherits_trace_and_profile_hooks(selenium, hook):
     """settrace() and setprofile() callbacks should fire in promising tasks"""
@@ -1584,7 +1642,6 @@ def test_task_inherits_trace_and_profile_hooks(selenium, hook):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_new_event_loop_inside_task(selenium):
     """A call that stack switches can create and drive its own event loop.
 
@@ -1626,7 +1683,6 @@ def test_new_event_loop_inside_task(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_signal_handler_runs_inside_promising_task(selenium):
     """A signal detected by task bytecode runs its handler on that task."""
     result = selenium.run_js(
@@ -1702,7 +1758,6 @@ def test_signal_handler_runs_inside_promising_task(selenium):
 
 
 @requires_jspi
-@pytest.mark.requires_dynamic_linking
 def test_gc_with_evicted_suspended_task(selenium):
     """Walking every thread state's frames must not touch a suspended task's
     evicted argument stack.

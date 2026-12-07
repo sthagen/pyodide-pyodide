@@ -14,7 +14,6 @@ def get_micropip_wheel() -> Path:
 
 
 @pytest.mark.skip_refcount_check
-@pytest.mark.xfail_browsers(node="Loading urls in node seems to time out right now")
 def test_load_from_url(selenium_standalone_refresh, httpserver):
     selenium = selenium_standalone_refresh
 
@@ -100,23 +99,22 @@ def test_list_loaded_urls(selenium_standalone_refresh):
 
 def test_uri_mismatch(selenium_standalone_refresh):
     selenium_standalone_refresh.load_package("micropip")
-    selenium_standalone_refresh.load_package(
-        "http://some_url/micropip-3.0.6-py3-none-any.whl"
-    )
-    assert (
-        "URI mismatch, attempting to load package micropip"
-        in selenium_standalone_refresh.logs
-    )
+    with pytest.raises(
+        RuntimeError, match="URI mismatch, attempting to load package micropip"
+    ):
+        selenium_standalone_refresh.load_package(
+            "http://some_url/micropip-3.0.6-py3-none-any.whl"
+        )
 
 
 def test_invalid_package_name(selenium):
     with pytest.raises(
-        selenium.JavascriptException,
+        RuntimeError,
         match=r"'wrong name\+\$' is not a valid package name or URL",
     ):
         selenium.load_package("wrong name+$")
     with pytest.raises(
-        selenium.JavascriptException,
+        RuntimeError,
         match="'tcp://some_url' is not a valid package name or URL",
     ):
         selenium.load_package("tcp://some_url")
@@ -130,7 +128,6 @@ def test_load_package_return(selenium_standalone_refresh):
     assert package[0]["packageType"] == "package"
 
 
-@pytest.mark.xfail_browsers(node="Loading urls in node seems to time out right now")
 def test_load_package_return_from_url(
     selenium_standalone_refresh,
 ):
@@ -201,26 +198,49 @@ def test_load_handle_failure(selenium_standalone_refresh):
     selenium = selenium_standalone_refresh
     selenium.load_package("micropip")
     selenium.run("import micropip")
-    with pytest.raises(
-        selenium.JavascriptException, match="No known package with name 'micropip2'"
-    ):
+    with pytest.raises(RuntimeError, match="No known package with name 'micropip2'"):
         selenium.load_package("micropip2")
     assert "Loaded micropip" in selenium.logs
 
 
 @pytest.mark.skip_refcount_check
 def test_load_failure_retry(selenium_standalone_refresh):
-    """Check that a package can be loaded after failing to load previously"""
+    """Check that loadPackage rejects and a failed package can be retried."""
     selenium = selenium_standalone_refresh
-    selenium.load_package("http://invalidurl/micropip-2021.3-py3-none-any.whl")
-    assert selenium.logs.count("Loading micropip") == 1
-    assert (
-        selenium.logs.count("The following error occurred while loading micropip:") == 1
+    result = selenium.run_js(
+        """
+        const packageData = pyodide._api.lockfile_packages["iniconfig"];
+        const originalFileName = packageData.file_name;
+        packageData.file_name = "/nonexistent/iniconfig.whl";
+        try {
+            await pyodide.loadPackage(["iniconfig", "micropip"]);
+        } catch (error) {
+            return [
+                error.name,
+                error.message,
+                error.errors.length,
+                error.errors[0].message,
+                "iniconfig" in pyodide.loadedPackages,
+                "micropip" in pyodide.loadedPackages,
+            ];
+        } finally {
+            packageData.file_name = originalFileName;
+        }
+        throw new Error("loadPackage unexpectedly resolved");
+        """
     )
-    assert selenium.run_js("return Object.keys(pyodide.loadedPackages)") == []
-    selenium.load_package("micropip")
-    selenium.run("import micropip")
-    assert selenium.run_js("return Object.keys(pyodide.loadedPackages)") == ["micropip"]
+
+    error_name, message, cause_count, cause_message, failed, loaded = result
+    assert error_name == "AggregateError"
+    assert message.startswith("Failed to load iniconfig:")
+    assert cause_count == 1
+    assert cause_message in message
+    assert not failed
+    assert loaded
+
+    selenium.load_package("iniconfig")
+    selenium.run("import iniconfig")
+    assert selenium.run_js('return "iniconfig" in pyodide.loadedPackages;')
 
 
 def test_load_twice(selenium_standalone_refresh):
@@ -230,26 +250,29 @@ def test_load_twice(selenium_standalone_refresh):
 
 
 def test_load_twice_different_source(selenium_standalone_refresh):
-    selenium_standalone_refresh.load_package(
-        [
-            "https://foo/micropip-2021.3-py3-none-any.whl",
-            "https://bar/micropip-2021.3-py3-none-any.whl",
-        ]
-    )
-    assert (
-        "Loading same package micropip from https://bar/micropip-2021.3-py3-none-any.whl and https://foo/micropip-2021.3-py3-none-any.whl"
-        in selenium_standalone_refresh.logs
-    )
+    with pytest.raises(
+        RuntimeError,
+        match="Loading same package micropip from https://bar/micropip-2021.3-py3-none-any.whl and https://foo/micropip-2021.3-py3-none-any.whl",
+    ):
+        selenium_standalone_refresh.load_package(
+            [
+                "https://foo/micropip-2021.3-py3-none-any.whl",
+                "https://bar/micropip-2021.3-py3-none-any.whl",
+            ]
+        )
 
 
 def test_load_twice_same_source(selenium_standalone_refresh):
-    selenium_standalone_refresh.load_package(
-        [
-            "https://foo/micropip-2021.3-py3-none-any.whl",
-            "https://foo/micropip-2021.3-py3-none-any.whl",
-        ]
-    )
-    assert "Loading same package micropip" not in selenium_standalone_refresh.logs
+    # The fake URL can't be fetched, so loading fails; we only check that no
+    # "same package" conflict is reported for identical sources.
+    with pytest.raises(RuntimeError) as excinfo:
+        selenium_standalone_refresh.load_package(
+            [
+                "https://foo/micropip-2021.3-py3-none-any.whl",
+                "https://foo/micropip-2021.3-py3-none-any.whl",
+            ]
+        )
+    assert "Loading same package micropip" not in str(excinfo.value)
 
 
 def test_js_load_package_from_python(selenium_standalone_refresh):
@@ -675,7 +698,9 @@ def test_init_loaded_packages(monkeypatch, tmp_path):
         assert getattr(loadedPackages, dist.name) == result
 
 
-@pytest.mark.xfail_browsers(node="Some fetch trouble")
+@pytest.mark.xfail_browsers(
+    node="Absolute URLs in the lock file file_name are resolved as local paths in node"
+)
 @pytest.mark.skip_refcount_check
 @pytest.mark.skip_pyproxy_check
 @pytest.mark.requires_dynamic_linking
@@ -709,7 +734,7 @@ def test_custom_lockfile(selenium_standalone_noload):
         custom_lockfile.unlink()
 
 
-@pytest.mark.xfail_browsers(node="Some fetch trouble")
+@pytest.mark.xfail_browsers(node="No localStorage in node")
 @pytest.mark.skip_refcount_check
 @pytest.mark.skip_pyproxy_check
 @pytest.mark.requires_dynamic_linking
@@ -821,6 +846,40 @@ def test_lock_file_contents_error(selenium_standalone_noload):
         )
 
 
+@pytest.mark.xfail_browsers(node="Node reads the lockfile from the file system")
+def test_lock_file_request_failed(selenium_standalone_noload, httpserver):
+    # An error page must not be parsed as the lockfile: loadPyodide rejects
+    # naming the file and the status, as loadBinaryFile does.
+    selenium = selenium_standalone_noload
+    httpserver.expect_oneshot_request("/pyodide-lock.json").respond_with_data(
+        "Service Unavailable",
+        headers={"Access-Control-Allow-Origin": "*"},
+        status=503,
+    )
+    lockfile_url = httpserver.url_for("/pyodide-lock.json")
+    message = re.escape(f"Failed to load '{lockfile_url}': request failed (503).")
+    with pytest.raises(selenium.JavascriptException, match=message):
+        selenium.run_js(f"await loadPyodide({{lockFileURL: {lockfile_url!r}}});")
+
+
+@pytest.mark.xfail_browsers(node="Node reads the lockfile from the file system")
+def test_lock_file_not_json(selenium_standalone_noload, httpserver):
+    # A page served in the lock file's place (by a misconfigured host or a
+    # proxy) is not parsed into a bare SyntaxError: loadPyodide rejects
+    # naming the file.
+    selenium = selenium_standalone_noload
+    httpserver.expect_oneshot_request("/pyodide-lock.json").respond_with_data(
+        "<!doctype html><title>Not the lock file</title>",
+        content_type="text/html",
+        headers={"Access-Control-Allow-Origin": "*"},
+        status=200,
+    )
+    lockfile_url = httpserver.url_for("/pyodide-lock.json")
+    message = re.escape(f"Failed to load '{lockfile_url}': not valid JSON.")
+    with pytest.raises(selenium.JavascriptException, match=message):
+        selenium.run_js(f"await loadPyodide({{lockFileURL: {lockfile_url!r}}});")
+
+
 def test_lock_file_contents_relative_file_name(selenium_standalone_noload, tmp_path):
     selenium = selenium_standalone_noload
     orig_lockfile = DIST_PATH / "pyodide-lock.json"
@@ -841,15 +900,19 @@ def test_lock_file_contents_relative_file_name(selenium_standalone_noload, tmp_p
     }
     message = 'Lock file file_name for package "dummy_pkg" is relative path "dummy_pkg-0.1.0-py3-none-any.whl" but no packageBaseUrl provided'
     content = json.dumps(lockfile_content)
-    selenium.run_js(
-        """
-        const py = await loadPyodide({
-            lockFileContents: %s,
-        });
-        await py.loadPackage("dummy_pkg");
-        """
-        % content
-    )
+    with pytest.raises(
+        selenium.JavascriptException,
+        match="AggregateError: Failed to load dummy_pkg",
+    ):
+        selenium.run_js(
+            """
+            const py = await loadPyodide({
+                lockFileContents: %s,
+            });
+            await py.loadPackage("dummy_pkg");
+            """
+            % content
+        )
     assert message in selenium.logs
 
 
